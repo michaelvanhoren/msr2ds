@@ -15,6 +15,20 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Restore dedicated HDR Lab signing key
+        env:
+          MSR_HDR_KEYSTORE_B64: ${{ secrets.MSR_HDR_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$MSR_HDR_KEYSTORE_B64" ]; then
+            echo "::error::Set the MSR_HDR_KEYSTORE_B64 repository Actions secret before building."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$MSR_HDR_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/msr-hdr-lab.p12"
+          keytool -list -keystore "$RUNNER_TEMP/msr-hdr-lab.p12" -storetype PKCS12 -storepass android -alias msr-native
+          echo "MSR_ANDROID_KEYSTORE=$RUNNER_TEMP/msr-hdr-lab.p12" >> "$GITHUB_ENV"
+          echo "MSR_ANDROID_KEYSTORE_PASS=android" >> "$GITHUB_ENV"
+          echo "MSR_ANDROID_KEY_ALIAS=msr-native" >> "$GITHUB_ENV"
       - name: Set up Android command-line tools
         uses: android-actions/setup-android@v3
         with:
@@ -43,10 +57,6 @@ jobs:
               assert s.count(old) == 1, str(path)
               path.write_text(s.replace(old, new))
           PY
-      - uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: msr-hdr-lab-debug-keystore-v1
       - name: Build ARM64 APK
         working-directory: native/android
         run: |
@@ -56,6 +66,9 @@ jobs:
             -Pmsr.zstd="$RUNNER_TEMP/msr-deps/zstd" \
             -Pmsr.png="$RUNNER_TEMP/msr-deps/libpng" \
             -Pmsr.jobs=4
+      - name: Verify APK signature
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs native/android/app/build/outputs/apk/release/*.apk
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
