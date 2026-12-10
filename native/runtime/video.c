@@ -28,6 +28,12 @@
 #include <SDL.h>
 #include <SDL_vulkan.h>
 #include <SDL_syswm.h>
+#ifdef __ANDROID__
+#include <SDL_system.h>
+#include <jni.h>
+#include <android/native_window.h>
+#include <android/data_space.h>
+#endif
 #include <vulkan/vulkan.h>
 #ifdef __APPLE__
 #include <vulkan/vulkan_metal.h>   /* VK_EXT_metal_objects: the window's drawable taken outside the queue (video_frame) */
@@ -77,6 +83,50 @@ static int hdr_mode;                 /* the swapchain now: 0 SDR, 1 HDR10 (PQ, B
 static int hdr_option;               /* 0 no HDR here, 1 the display is not in HDR mode, 2 HDR possible (msr_overlay_hdr) */
 static float disp_peak = 1000.f, disp_paper = 200.f;   /* nits: the display's peak, Windows' SDR content white */
 static int has_colorspace_ext, has_hdr_metadata;
+#ifdef __ANDROID__
+static int android_hdr10, android_hdr_queried;
+static float android_peak, android_average, android_min;
+/* Query actual display capabilities, not the Vulkan color-space list. */
+static void android_hdr_caps(void) {
+    if (android_hdr_queried) return;
+    JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+    if (!env) return;
+    jobject activity = (jobject)SDL_AndroidGetActivity();
+    if (!activity) return;
+    android_hdr_queried = 1;
+    jclass cls = (*env)->GetObjectClass(env, activity);
+    jmethodID method = cls ? (*env)->GetMethodID(env, cls, "hdrDisplayInfo", "()[F") : NULL;
+    jfloatArray values = method ? (jfloatArray)(*env)->CallObjectMethod(env, activity, method) : NULL;
+    if (!(*env)->ExceptionCheck(env) && values && (*env)->GetArrayLength(env, values) >= 4) {
+        jfloat caps[4] = {0};
+        (*env)->GetFloatArrayRegion(env, values, 0, 4, caps);
+        if (!(*env)->ExceptionCheck(env)) {
+            android_hdr10 = caps[0] > 0;
+            android_peak = caps[1];
+            android_average = caps[2];
+            android_min = caps[3];
+        }
+    }
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (values) (*env)->DeleteLocalRef(env, values);
+    if (cls) (*env)->DeleteLocalRef(env, cls);
+    (*env)->DeleteLocalRef(env, activity);
+    fprintf(stderr, "video: Android display HDR10 %s, peak %.2f, average %.2f, minimum %.3f nits\n",
+            android_hdr10 ? "yes" : "no", android_peak, android_average, android_min);
+}
+#endif
+/* Resolve levels consistently for the shader, metadata and log. */
+static void hdr_levels(float *pk, float *pp) {
+    msr_hdr(pk, pp);
+    if (*pk <= 0.f) *pk = disp_peak;
+    if (*pp <= 0.f) *pp = disp_paper;
+#ifdef __ANDROID__
+    if (hdr_mode == 1 && android_hdr10 && android_peak > 0.f) {
+        if (*pk > android_peak) *pk = android_peak;
+        if (*pp > *pk) *pp = *pk;
+    }
+#endif
+}
 static int has_memory_budget;   /* VK_EXT_memory_budget: the GPU's memory in use, for the log (video_gpu_memory) */
 #ifdef __APPLE__
 /* MoltenVK takes the window's next CAMetalDrawable only when a submission first uses the swapchain image, inside
@@ -673,10 +723,21 @@ void video_set_fps(int fps) {
 
 /* the surface's formats: SDR (B8G8R8A8_UNORM in the sRGB color space, else R8G8B8A8_UNORM, else the first: Azahar
    takes only those two, a phone may list another first), and the HDR ones (0 when absent) */
-static void surface_formats(VkFormat *sdr, VkColorSpaceKHR *sdr_cs, VkFormat *hdr10, VkFormat *scrgb) {
+static void surface_formats(VkFormat *sdr, VkColorSpaceKHR *sdr_cs, VkFormat *hdr10, VkFormat *scrgb, int *pq_tag) {
     uint32_t nf = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surf, &nf, NULL);
     VkSurfaceFormatKHR fmts[64]; if (nf > 64) nf = 64; vkGetPhysicalDeviceSurfaceFormatsKHR(phys, surf, &nf, fmts);
     *sdr = fmts[0].format; *sdr_cs = fmts[0].colorSpace; *hdr10 = *scrgb = VK_FORMAT_UNDEFINED;
+    if (pq_tag) *pq_tag = 0;
+#ifdef __ANDROID__
+    android_hdr_caps();
+    static int logged_formats;
+    if (!logged_formats) {
+        logged_formats = 1;
+        fprintf(stderr, "video: Android surface formats (format/color space):");
+        for (uint32_t i = 0; i < nf; i++) fprintf(stderr, " %d/%d", (int)fmts[i].format, (int)fmts[i].colorSpace);
+        fprintf(stderr, "\n");
+    }
+#endif
     for (uint32_t i = 0; i < nf; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { *sdr = fmts[i].format; *sdr_cs = fmts[i].colorSpace; }
     for (uint32_t i = 0; i < nf; i++) {
@@ -684,15 +745,32 @@ static void surface_formats(VkFormat *sdr, VkColorSpaceKHR *sdr_cs, VkFormat *hd
         if (fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && (fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmts[i].format == VK_FORMAT_A2R10G10B10_UNORM_PACK32)) *hdr10 = fmts[i].format;
         if (fmts[i].colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && fmts[i].format == VK_FORMAT_R16G16B16A16_SFLOAT) *scrgb = fmts[i].format;
     }
+#ifdef __ANDROID__
+    /* Android 13 may omit HDR10 from Vulkan while the display supports it.
+       Use an advertised 10-bit UNORM/sRGB pair, then tag the window BT.2020 PQ
+       after swapchain creation (Pinyon Shift #500). Never request an unlisted pair. */
+    if (!*hdr10 && android_hdr10) {
+        for (uint32_t i = 0; i < nf; i++) {
+            if (fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+                *hdr10 = fmts[i].format;
+                if (pq_tag) *pq_tag = 1;
+                break;
+            }
+        }
+    }
+#endif
 }
 
 int win_hdr_info(void *hwnd, float *peak, float *paper);   /* win/hdr_win.c */
 /* whether HDR output is possible on the window's display (at start, and when the settings open: Windows' "Use HDR" may
    have changed), told to the settings overlay */
 static void hdr_detect(void) {
-    VkFormat sdr, h10, scrgb; VkColorSpaceKHR cs; surface_formats(&sdr, &cs, &h10, &scrgb);
+    VkFormat sdr, h10, scrgb; VkColorSpaceKHR cs; surface_formats(&sdr, &cs, &h10, &scrgb, NULL);
     int formats = has_colorspace_ext && (h10 || scrgb) && !g_vk_rp, opt = 0;   /* (HDR: Vulkan 1.3 only) */
     float peak = 1000.f, paper = 200.f;
+#ifdef __ANDROID__
+    if (android_hdr10 && android_peak > 0.f) peak = android_peak;
+#endif
 #ifdef _WIN32
     SDL_SysWMinfo wi; SDL_VERSION(&wi.version);
     int on = SDL_GetWindowWMInfo(win, &wi) && win_hdr_info(wi.info.win.window, &peak, &paper);
@@ -768,10 +846,12 @@ static int create_swapchain(void) {
         return -1;
     }
     VkFormat h10, scrgb; VkColorSpaceKHR cs;
-    surface_formats(&sc_format, &cs, &h10, &scrgb);
+    int pq_tag = 0;
+    surface_formats(&sc_format, &cs, &h10, &scrgb, &pq_tag);
     hdr_mode = 0;
     if (hdr_wanted() && (h10 || scrgb)) {
-        hdr_mode = h10 ? 1 : 2; sc_format = h10 ? h10 : scrgb; cs = h10 ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+        hdr_mode = h10 ? 1 : 2; sc_format = h10 ? h10 : scrgb;
+        cs = h10 ? (pq_tag ? VK_COLOR_SPACE_SRGB_NONLINEAR_KHR : VK_COLOR_SPACE_HDR10_ST2084_EXT) : VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
     }
     sc_extent = caps.currentExtent;
     if (sc_extent.width == UINT32_MAX) { int w, h; SDL_Vulkan_GetDrawableSize(win, &w, &h); sc_extent.width = (uint32_t)w; sc_extent.height = (uint32_t)h; }
@@ -857,16 +937,30 @@ static int create_swapchain(void) {
         return -1;
     }
     if (old) vkDestroySwapchainKHR(dev, old, NULL);
+#ifdef __ANDROID__
+    if (hdr_mode == 1 && pq_tag) {
+        SDL_SysWMinfo wi; SDL_VERSION(&wi.version);
+        int result = -1;
+        if (SDL_GetWindowWMInfo(win, &wi) && wi.info.android.window)
+            result = ANativeWindow_setBuffersDataSpace(wi.info.android.window, ADATASPACE_BT2020_PQ);
+        fprintf(stderr, "video: HDR lab: 10-bit swapchain BT.2020 PQ dataspace override result %d\n", result);
+        if (result != 0) {
+            /* Do not present PQ-encoded pixels as SDR if the override failed. */
+            snprintf(init_error, sizeof init_error, "Android HDR10 dataspace override failed (%d)", result);
+            vkDestroySwapchainKHR(dev, swap, NULL); swap = VK_NULL_HANDLE;
+            return -1;
+        }
+    }
+#endif
     pw_attach();
     sc_count = MAX_IMAGES; VK(vkGetSwapchainImagesKHR(dev, swap, &sc_count, sc_images));
     {   /* what the presentation waits on (main.c's "presenting waits" line) */
         static const char *pm[4] = { "immediate", "mailbox", "FIFO", "FIFO relaxed" };
         char hdr[96] = ", SDR";   /* the picture as it is sent: HDR in use, and at what brightness (the settings, else the display's) */
-        if (ci.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT || ci.imageColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) {
-            float pk, pp; msr_hdr(&pk, &pp);
+        if (hdr_mode) {
+            float pk, pp; hdr_levels(&pk, &pp);
             snprintf(hdr, sizeof hdr, ", HDR on (%s, highlights %.0f nits, paper white %.0f nits%s)",
-                     ci.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT ? "HDR10" : "scRGB", pk > 0 ? pk : disp_peak, pp > 0 ? pp : disp_paper,
-                     pk > 0 || pp > 0 ? "" : ": the display's");
+                     hdr_mode == 1 ? (pq_tag ? "HDR10/PQ tagged" : "HDR10") : "scRGB", pk, pp, "");
         }
         fprintf(stderr, "video: swapchain %ux%u, %u images (at least %u), %s%s\n", sc_image_extent.width, sc_image_extent.height, sc_count, caps.minImageCount,
                 (unsigned)ci.presentMode < 4 ? pm[ci.presentMode] : "other", hdr);
@@ -910,10 +1004,21 @@ static int create_swapchain(void) {
         if (hdr_mode) {
             if (has_hdr_metadata) {   /* what the game's picture reaches: the display tone-maps the rest */
                 PFN_vkSetHdrMetadataEXT set = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(dev, "vkSetHdrMetadataEXT");
-                float pk, pp; msr_hdr(&pk, &pp); if (pk <= 0) pk = disp_peak; if (pp <= 0) pp = disp_paper;
+                float pk, pp; hdr_levels(&pk, &pp);
                 VkHdrMetadataEXT md = { .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
                     .displayPrimaryRed = { 0.708f, 0.292f }, .displayPrimaryGreen = { 0.170f, 0.797f }, .displayPrimaryBlue = { 0.131f, 0.046f },
                     .whitePoint = { 0.3127f, 0.3290f }, .maxLuminance = pk, .minLuminance = 0.f, .maxContentLightLevel = pk, .maxFrameAverageLightLevel = pp };
+#ifdef __ANDROID__
+                if (hdr_mode == 1 && android_hdr10 && android_peak > 0.f) {
+                    md.maxLuminance = android_peak;
+                    md.minLuminance = android_min >= 0.f && android_min < android_peak ? android_min : 0.f;
+                    md.maxContentLightLevel = pk;
+                    /* MaxFALL is an estimate, not measured per-frame content data. */
+                    md.maxFrameAverageLightLevel = android_average > 0.f && android_average < pk ? android_average : pk;
+                    fprintf(stderr, "video: HDR lab: metadata peak %.2f, min %.3f, MaxCLL %.2f, MaxFALL %.2f nits\n",
+                            md.maxLuminance, md.minLuminance, md.maxContentLightLevel, md.maxFrameAverageLightLevel);
+                }
+#endif
                 if (set) set(dev, 1, &swap, &md);
             }
             fprintf(stderr, "video: HDR output (%s)\n", hdr_mode == 1 ? "HDR10" : "scRGB");
@@ -1417,7 +1522,7 @@ static int vk_open(int win_w, int win_h, int probe) {
 #endif
     /* swapchain format first (the presenter's target uses it), then the presenter, then the swapchain-sized resources */
     stage_set(STAGE_MAIN, "reading the window's formats");
-    { VkFormat h10, scrgb; VkColorSpaceKHR cs; surface_formats(&sdr_format, &cs, &h10, &scrgb); sc_format = sdr_format; }
+    { VkFormat h10, scrgb; VkColorSpaceKHR cs; surface_formats(&sdr_format, &cs, &h10, &scrgb, NULL); sc_format = sdr_format; }
     stage_set(STAGE_MAIN, "making the presenter (its shaders compiled)");
     gpu_ok = !gpu_init();
     stage_set(STAGE_MAIN, "checking for HDR");
@@ -2881,7 +2986,7 @@ int video_frame(void) {
             barrier_img(sc_images[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
             vk_mark(cmdbuf, VKM_HDR, frame_mark);
             begin_pass_view(sc_views[idx], sc_format, sc_image_extent, eye_band() ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE, 1);   /* (a band: black around it) */
-            float pk, pp; msr_hdr(&pk, &pp); if (pk <= 0) pk = disp_peak; if (pp <= 0) pp = disp_paper;
+            float pk, pp; hdr_levels(&pk, &pp);
             /* the knee (the SDR luminance where the highlights' expansion starts) and how far it moves them toward white:
                hdr.frag expand(); PWR_HDR_KNEE, PWR_HDR_DESAT for comparisons */
             static float knee = -1, desat;

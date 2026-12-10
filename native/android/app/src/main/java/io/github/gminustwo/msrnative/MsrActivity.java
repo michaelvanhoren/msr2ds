@@ -51,6 +51,19 @@ public class MsrActivity extends SDLActivity {
         bottom.onResume();
     }
 
+    /** Display HDR10 support, maximum, average and minimum luminance (nits), for the native presenter. */
+    public float[] hdrDisplayInfo() {
+        android.view.Display display = getWindowManager().getDefaultDisplay();
+        if (display == null) return new float[4];
+        android.view.Display.HdrCapabilities caps = display.getHdrCapabilities();
+        if (caps == null) return new float[4];
+        boolean hdr10 = false;
+        for (int type : caps.getSupportedHdrTypes())
+            if (type == android.view.Display.HdrCapabilities.HDR_TYPE_HDR10) hdr10 = true;
+        return new float[] {hdr10 ? 1f : 0f, caps.getDesiredMaxLuminance(),
+            caps.getDesiredMaxAverageLuminance(), caps.getDesiredMinLuminance()};
+    }
+
     /** From the game (video.c, through android.c): the bottom screen on a second display, or not. */
     public void bottomDisplay(boolean on) {
         bottom.want(on);
