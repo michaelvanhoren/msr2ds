@@ -65,7 +65,9 @@ static uint32_t qfam;
 static VkSwapchainKHR swap;
 static VkImage sc_images[MAX_IMAGES];
 static uint32_t sc_count;
-static VkExtent2D sc_extent;
+static VkExtent2D sc_extent;       /* logical, upright drawable size */
+static VkExtent2D sc_image_extent; /* physical swapchain image size */
+static int hdr_rotation;          /* Android HDR lab: clockwise degrees in final pass */
 static VkFormat sc_format;
 /* HDR output (hdr.frag): the swapchain is HDR10 or scRGB while the player has HDR on and the display is in HDR mode; the
    game is drawn into target as in SDR, the interface (HUD pieces, menus, the settings) into ui_layer, and hdr.frag
@@ -795,6 +797,28 @@ static int create_swapchain(void) {
     { int w, h; SDL_Vulkan_GetDrawableSize(win, &w, &h); if (w > 0 && h > 0) { sc_extent.width = (uint32_t)w; sc_extent.height = (uint32_t)h; } }
 #endif
     if (!sc_extent.width || !sc_extent.height) return 0;   /* minimized: try again next frame */
+    sc_image_extent = sc_extent;
+    hdr_rotation = 0;
+#ifdef __ANDROID__
+    /* HDR lab: retain the upright game and UI targets, pre-rotate only the
+       final HDR quad to the panel's native orientation. Leave SDR and stereo alone. */
+    if (hdr_mode && !stereo_wanted() && (caps.supportedTransforms & caps.currentTransform)) {
+        switch (caps.currentTransform) {
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR: hdr_rotation = 90; break;
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: hdr_rotation = 180; break;
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: hdr_rotation = 270; break;
+        default: break;
+        }
+        if (hdr_rotation) transform = caps.currentTransform;
+        if (hdr_rotation == 90 || hdr_rotation == 270) {
+            sc_image_extent.width = sc_extent.height;
+            sc_image_extent.height = sc_extent.width;
+        }
+    }
+    fprintf(stderr, "video: HDR lab: surface transform %#x, requested %#x, supported %#x, pre-rotation %d degrees, logical %ux%u, image %ux%u\n",
+            (unsigned)caps.currentTransform, (unsigned)transform, (unsigned)caps.supportedTransforms, hdr_rotation,
+            sc_extent.width, sc_extent.height, sc_image_extent.width, sc_image_extent.height);
+#endif
     /* opaque, or what the surface has (Android's often only inherit) */
     VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if (!(caps.supportedCompositeAlpha & alpha))
@@ -802,7 +826,7 @@ static int create_swapchain(void) {
             if (caps.supportedCompositeAlpha & bit) { alpha = (VkCompositeAlphaFlagBitsKHR)bit; break; }
     uint32_t n = caps.minImageCount + 1; if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount;
     VkSwapchainCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surf, .minImageCount = n,
-        .imageFormat = sc_format, .imageColorSpace = cs, .imageExtent = sc_extent, .imageArrayLayers = 1,
+        .imageFormat = sc_format, .imageColorSpace = cs, .imageExtent = sc_image_extent, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         .preTransform = transform, .compositeAlpha = alpha,
         .presentMode = present_mode(), .clipped = VK_TRUE, .oldSwapchain = swap };
@@ -817,7 +841,7 @@ static int create_swapchain(void) {
            What was asked, for the log; then once more on a surface made again */
         fprintf(stderr, "video: vkCreateSwapchainKHR: the window is in use (images %u of %u-%u, %ux%u, format %d, color space %d, "
                 "usage %#x of %#x, transform %#x of %#x, alpha %#x, present mode %d): its surface again\n", n, caps.minImageCount,
-                caps.maxImageCount, sc_extent.width, sc_extent.height, (int)sc_format, (int)cs, (unsigned)ci.imageUsage,
+                caps.maxImageCount, sc_image_extent.width, sc_image_extent.height, (int)sc_format, (int)cs, (unsigned)ci.imageUsage,
                 (unsigned)caps.supportedUsageFlags, (unsigned)transform, (unsigned)caps.supportedTransforms, (unsigned)alpha, (int)ci.presentMode);
         swap = VK_NULL_HANDLE;
         vkDestroySurfaceKHR(inst, surf, NULL); surf = VK_NULL_HANDLE;
@@ -844,7 +868,7 @@ static int create_swapchain(void) {
                      ci.imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT ? "HDR10" : "scRGB", pk > 0 ? pk : disp_peak, pp > 0 ? pp : disp_paper,
                      pk > 0 || pp > 0 ? "" : ": the display's");
         }
-        fprintf(stderr, "video: swapchain %ux%u, %u images (at least %u), %s%s\n", sc_extent.width, sc_extent.height, sc_count, caps.minImageCount,
+        fprintf(stderr, "video: swapchain %ux%u, %u images (at least %u), %s%s\n", sc_image_extent.width, sc_image_extent.height, sc_count, caps.minImageCount,
                 (unsigned)ci.presentMode < 4 ? pm[ci.presentMode] : "other", hdr);
     }
     sc_bgra = sc_format == VK_FORMAT_B8G8R8A8_UNORM || sc_format == VK_FORMAT_B8G8R8A8_SRGB;
@@ -2856,7 +2880,7 @@ int video_frame(void) {
             barrier_img(ui_layer.img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
             barrier_img(sc_images[idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
             vk_mark(cmdbuf, VKM_HDR, frame_mark);
-            begin_pass_view(sc_views[idx], sc_format, sc_extent, eye_band() ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE, 1);   /* (a band: black around it) */
+            begin_pass_view(sc_views[idx], sc_format, sc_image_extent, eye_band() ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE, 1);   /* (a band: black around it) */
             float pk, pp; msr_hdr(&pk, &pp); if (pk <= 0) pk = disp_peak; if (pp <= 0) pp = disp_paper;
             /* the knee (the SDR luminance where the highlights' expansion starts) and how far it moves them toward white:
                hdr.frag expand(); PWR_HDR_KNEE, PWR_HDR_DESAT for comparisons */
@@ -2871,7 +2895,7 @@ int video_frame(void) {
             for (int eye = 0; eye < eyes; eye++) {
                 const float x0 = !stereo_mode ? -1.f : (eye ^ (swap_eyes != 0)) ? 0.f : -1.f, x1 = !stereo_mode ? 1.f : x0 + 1.f;
                 const float y1 = (float)eye_h() / (float)sc_extent.height;   /* (a band: the middle half) */
-                Push hp = { { x0, -y1, x1, y1 }, { W, H, 1, 1 }, { hdr_mode, srgb, 0, 0 }, { extra[0], extra[1], extra[2], extra[3] } };
+                Push hp = { { x0, -y1, x1, y1 }, { W, H, 1, 1 }, { hdr_mode, srgb, hdr_rotation, 0 }, { extra[0], extra[1], extra[2], extra[3] } };
                 VkDescriptorImageInfo ii[2] = { { smp_linear, eye ? target_r.view : target.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }, { smp_linear, ui_layer.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
                 VkWriteDescriptorSet wds[2] = { { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[0] },
                                                 { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[1] } };

@@ -7,7 +7,7 @@
 layout(push_constant) uniform P {
     vec4 dst;      // present.vert's quad: the whole target, or an eye's half
     vec4 src;
-    ivec4 mode;    // x: 0 SDR, 1 HDR10, 2 scRGB; y (SDR): 1 the swapchain is sRGB (it encodes what is written)
+    ivec4 mode;    // x: 0 SDR, 1 HDR10, 2 scRGB; y (SDR): 1 the swapchain is sRGB; z: HDR pre-rotation in degrees
     vec4 extra;    // x: paper white (nits), y: peak (nits), z: the knee (SDR level where the expansion starts), w: how far
                    // the expanded light moves toward white
 } p;
@@ -47,9 +47,15 @@ vec3 srgb_decode(vec3 c) {
 }
 
 void main() {
-    vec4 u = texture(ui, uv);
+    // Inverse mapping from the panel-oriented output to the upright game/UI.
+    // The full-screen quad is unchanged; both layers rotate together.
+    vec2 sample_uv = uv;
+    if (p.mode.z == 90) sample_uv = vec2(uv.y, 1.0 - uv.x);
+    else if (p.mode.z == 180) sample_uv = vec2(1.0) - uv;
+    else if (p.mode.z == 270) sample_uv = vec2(1.0 - uv.y, uv.x);
+    vec4 u = texture(ui, sample_uv);
     if (p.mode.x == 0) {   // SDR: the interface over the picture, as it is drawn straight into the picture without 3D
-        vec3 c = texture(game, uv).rgb * (1.0 - u.a) + u.rgb;
+        vec3 c = texture(game, sample_uv).rgb * (1.0 - u.a) + u.rgb;
         o = vec4(p.mode.y == 1 ? srgb_decode(c) : c, 1.0);
         return;
     }
@@ -57,7 +63,7 @@ void main() {
     // the pause menu's; from a quarter of coverage, smoothly below) the picture stays at its SDR level, so they darken
     // it as in SDR (2026-11-03, the user: the file select's background was "not contrasted enough"; expanded first, a
     // 25% see-through card still showed it at ~90% of paper white)
-    vec3 lin = linear(texture(game, uv).rgb);
+    vec3 lin = linear(texture(game, sample_uv).rgb);
     vec3 g = mix(expand(lin), lin, smoothstep(0.0, 0.25, u.a)) * p.extra.x;
     vec3 ul = u.a > 0.0 ? linear(u.rgb / u.a) * p.extra.x : vec3(0.0);
     vec3 nits = g * (1.0 - u.a) + ul * u.a;
