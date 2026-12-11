@@ -122,7 +122,7 @@ static void hdr_levels(float *pk, float *pp) {
     if (*pp <= 0.f) *pp = disp_paper;
 #ifdef __ANDROID__
     if (hdr_mode == 1 && android_hdr10 && android_peak > 0.f) {
-        if (*pk > android_peak) *pk = android_peak;
+        /* The advertised peak is the automatic default, not a ceiling on manual calibration. */
         if (*pp > *pk) *pp = *pk;
     }
 #endif
